@@ -31,6 +31,9 @@ services:
       PREVIEW_PORT_MIN: ${PREVIEW_PORT_MIN:-20000}
       PREVIEW_PORT_MAX: ${PREVIEW_PORT_MAX:-20099}
       PREVIEW_DEFAULT_TTL: ${PREVIEW_DEFAULT_TTL:-900}
+      # Demo hook: seconds each held-claim port probe is artificially slowed
+      # by, to show the page stays responsive during a slow sweep. 0 = off.
+      PREVIEW_CLAIM_PROBE_DELAY: ${PREVIEW_CLAIM_PROBE_DELAY:-0}
     ports:
       - "8080:8080"
       # A 100-port block, published one-to-one so preview URLs work from the

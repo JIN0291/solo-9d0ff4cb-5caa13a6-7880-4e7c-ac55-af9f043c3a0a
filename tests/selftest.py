@@ -3,17 +3,27 @@
 Run: python3 -I tests/selftest.py
 Each scenario starts the real supervisor (the container entrypoint) in an
 isolated data directory and drives it through the same HTTP API the page uses.
+The claim-sweeper unit tests run in-process against a throwaway database.
 """
 import os
+import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import harness  # noqa: E402
+
+sys.path.insert(0, harness.APP)
+
+import manager as manager_mod  # noqa: E402
+import procs as procs_mod  # noqa: E402
+import store as store_mod  # noqa: E402
 
 RESULTS = []
 
@@ -341,6 +351,204 @@ def test_start_failure_recycled():
         p.shutdown()
 
 
+def test_slow_probe_keeps_page_responsive():
+    """A slow held-claim probe must not block creating previews or reclaims."""
+    lo, hi = harness.free_port_range(12)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    p.env_extra["PREVIEW_CLAIM_PROBE_DELAY"] = "8"  # each port probe takes 8s
+    try:
+        p.start()
+        pv = p.create(ttl=120, label="slow-sweep-victim")
+        port = pv["port"]
+        # A foreign process grabs the port the moment the preview lets go.
+        import threading
+        steal = {}
+        t = threading.Thread(
+            target=lambda: steal.update(
+                harness.http("POST", p.base + "/api/demo/steal-port",
+                             {"port": port}, timeout=40)[1].get("foreign", {})))
+        t.start()
+        time.sleep(0.5)
+        status, body = harness.http(
+            "POST", f"{p.base}/api/previews/{pv['id']}/crash", {})
+        assert status == 200, body
+        t.join(45)
+        assert steal.get("ok"), steal
+        done = p.preview_until(pv["id"], lambda x: x["state"] == "exited",
+                               what="port-taken finalize")
+        assert done["claimed"] is True, done
+
+        # Wait until a fresh (8-second) probe of the held claim is in flight.
+        marker = f"probing held claim on port {port}"
+        seen = p.log_text().count(marker)
+        p.wait_until(lambda: p.log_text().count(marker) > seen, timeout=30,
+                     what="slow probe in flight")
+        # While that probe is still sleeping, the page must stay usable.
+        t0 = time.time()
+        other = p.create(ttl=120, label="page-still-works")
+        create_s = time.time() - t0
+        assert create_s < 4, f"create took {create_s:.1f}s during a slow probe"
+        assert other["port"] != port, "held port was handed out"
+        t0 = time.time()
+        p.stop(other["id"])
+        stop_s = time.time() - t0
+        assert stop_s < 4, f"stop took {stop_s:.1f}s during a slow probe"
+        # The manager's main loop still reclaims the other preview.
+        p.preview_until(other["id"], lambda x: x["state"] == "exited",
+                        timeout=25, what="reclaim during slow probe")
+        # The external occupant leaves; the sleeping probe observes the port
+        # free when it wakes and releases the claim.
+        harness.http("POST", f"{p.base}/api/demo/release-port", {"port": port})
+        p.preview_until(pv["id"], lambda x: x["claimed"] is False, timeout=40,
+                        what="held claim released after slow probe")
+        assert harness.wait_free(port)
+        assert "reclaimed" in [e["kind"] for e in p.events()]
+        return f"create {create_s:.1f}s / stop {stop_s:.1f}s during an 8s probe"
+    finally:
+        p.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Claim sweeper unit tests (in-process, throwaway database)
+# ---------------------------------------------------------------------------
+
+def _unit_manager():
+    tmp = tempfile.mkdtemp(prefix="preview-sweeper-")
+    st = store_mod.Store(os.path.join(tmp, "preview.db"))
+    return tmp, st, manager_mod.Manager(st)
+
+
+def _seed_preview(st, preview_id, port, state):
+    with st.write() as c:
+        c.execute(
+            "INSERT INTO previews(id, port, ttl_seconds, created_at, expires_at,"
+            " state, updated_at) VALUES(?, ?, 60, ?, ?, ?, ?)",
+            (preview_id, port, store_mod.now(), store_mod.now() + 60, state,
+             store_mod.now()),
+        )
+
+
+def _seed_claim(st, port, preview_id, claimed_at):
+    with st.write() as c:
+        c.execute(
+            "INSERT INTO port_claims(port, preview_id, claimed_at) VALUES(?,?,?)",
+            (port, preview_id, claimed_at),
+        )
+
+
+def _claim(st, port):
+    return st.conn.execute(
+        "SELECT * FROM port_claims WHERE port = ?", (port,)).fetchone()
+
+
+def _events(st, kind=None):
+    if kind:
+        return st.conn.execute(
+            "SELECT * FROM events WHERE kind = ?", (kind,)).fetchall()
+    return st.conn.execute("SELECT * FROM events").fetchall()
+
+
+def test_sweeper_releases_claim_and_event_together():
+    """Release and its reclaimed event commit as one; duplicates are dropped."""
+    tmp, st, mgr = _unit_manager()
+    try:
+        port = harness.free_port_range(1)[0]
+        _seed_preview(st, 1, port, "exited")
+        _seed_claim(st, port, 1, 1000.0)
+        mgr.sweeper._apply((port, 1, 1000.0), "free", None)
+        assert _claim(st, port) is None, "claim not released"
+        evs = _events(st, "reclaimed")
+        assert len(evs) == 1 and evs[0]["preview_id"] == 1, \
+            [dict(e) for e in evs]
+        # The same result arriving again (late duplicate) records nothing.
+        mgr.sweeper._apply((port, 1, 1000.0), "free", None)
+        assert len(_events(st, "reclaimed")) == 1
+        return "claim released and reclaimed event committed together"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_sweeper_stale_result_ignored_after_reassign():
+    """A late probe result applies only to the claim it was taken from."""
+    tmp, st, mgr = _unit_manager()
+    try:
+        port = harness.free_port_range(1)[0]
+        _seed_preview(st, 1, port, "exited")
+        _seed_claim(st, port, 1, 1000.0)
+        # The claim is released and the same port handed to a new preview.
+        with st.write() as c:
+            c.execute("DELETE FROM port_claims WHERE port = ?", (port,))
+        _seed_preview(st, 2, port, "running")
+        _seed_claim(st, port, 2, 2000.0)
+        # Late results for the OLD claim must touch neither the new claim
+        # nor the event log.
+        mgr.sweeper._apply((port, 1, 1000.0), "held", 4242)
+        mgr.sweeper._apply((port, 1, 1000.0), "free", None)
+        claim = _claim(st, port)
+        assert claim is not None and claim["preview_id"] == 2, dict(claim)
+        assert claim["hold_reported"] == 0, dict(claim)
+        assert _events(st) == [], [dict(e) for e in _events(st)]
+        return "stale results left the reassigned claim and events untouched"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_sweeper_reconfirms_port_before_release():
+    """A 'free' probe result is re-confirmed before the claim is released."""
+    tmp, st, mgr = _unit_manager()
+    try:
+        port = harness.free_port_range(1)[0]
+        _seed_preview(st, 1, port, "exited")
+        _seed_claim(st, port, 1, 1000.0)
+        # The probe said "free", but the port is listened on again by the
+        # time the result is applied: the claim must survive.
+        sock = socket.socket()
+        try:
+            sock.bind(("0.0.0.0", port))
+            sock.listen(1)
+            mgr.sweeper._apply((port, 1, 1000.0), "free", None)
+        finally:
+            sock.close()
+        claim = _claim(st, port)
+        assert claim is not None, "claim released although the port was re-listened"
+        assert claim["hold_reported"] == 1, dict(claim)
+        assert len(_events(st, "port-held")) == 1
+        assert _events(st, "reclaimed") == []
+        # Once the listener is gone, the next free result releases the claim.
+        mgr.sweeper._apply((port, 1, 1000.0), "free", None)
+        assert _claim(st, port) is None
+        assert len(_events(st, "reclaimed")) == 1
+        return "re-listened port kept its claim; freed once really free"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_sweeper_probe_error_keeps_claim():
+    """A failing probe keeps the claim and records nothing."""
+    tmp, st, mgr = _unit_manager()
+    try:
+        port = harness.free_port_range(1)[0]
+        _seed_preview(st, 1, port, "exited")
+        _seed_claim(st, port, 1, 1000.0)
+        original = procs_mod.port_listener
+
+        def boom(_port):
+            raise OSError("procfs unavailable")
+
+        procs_mod.port_listener = boom
+        try:
+            claim, outcome, owner = mgr.sweeper._probe((port, 1, 1000.0))
+        finally:
+            procs_mod.port_listener = original
+        assert outcome == "error", outcome
+        mgr.sweeper._apply(claim, outcome, owner)
+        assert _claim(st, port) is not None, "probe error released the claim"
+        assert _events(st) == []
+        return "probe error kept the claim for the next round"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -397,6 +605,15 @@ TESTS = [
     ("no reuse before old exit confirmed",
      test_no_port_reused_before_old_exit_confirmed),
     ("busy range produces 409", test_start_failure_recycled),
+    ("slow probe keeps the page responsive",
+     test_slow_probe_keeps_page_responsive),
+    ("sweeper releases claim and event together",
+     test_sweeper_releases_claim_and_event_together),
+    ("sweeper ignores stale result after reassign",
+     test_sweeper_stale_result_ignored_after_reassign),
+    ("sweeper re-confirms port before release",
+     test_sweeper_reconfirms_port_before_release),
+    ("sweeper keeps claim on probe error", test_sweeper_probe_error_keeps_claim),
 ]
 
 

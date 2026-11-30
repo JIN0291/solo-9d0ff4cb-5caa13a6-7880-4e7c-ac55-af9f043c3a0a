@@ -18,7 +18,13 @@ Invariants:
   * A preview is only marked ``exited`` after that proof.  If another process
     listens on the port, the preview is marked exited, the claim is kept, and
     the new listener is never signalled.
+  * Held claims are re-checked by a background sweeper, outside any database
+    transaction, so a slow port probe never blocks the web page or this
+    reconcile loop.  A probe result applies only to the exact claim row it
+    was taken from; the release and its ``reclaimed`` event commit in one
+    transaction.
 """
+import concurrent.futures
 import os
 import signal
 import socket
@@ -36,11 +42,169 @@ from store import Store, now  # noqa: E402
 IDENT = f"mgr-{socket.gethostname()}-{os.getpid()}-{int(time.time())}"
 
 
+class ClaimSweeper:
+    """Re-check held port claims in the background and release them.
+
+    A claim outlives its preview when another process took the port: the
+    preview is marked ``exited`` and the claim is kept, so the port is never
+    handed out while occupied.  Re-checking such a port means crawling
+    ``/proc`` and trial-binding it, which can be slow, so it never happens
+    inside a database transaction or on the reconcile loop -- the web page
+    stays able to start previews and submit reclaims while a probe is
+    still running.
+
+    Every probe result is tagged with the exact claim row it belongs to
+    (``port``, ``preview_id``, ``claimed_at``).  Applying a result re-checks
+    that identity inside the transaction: if the claim was released and the
+    port handed to a new preview meanwhile, the late result is dropped and
+    touches neither the new claim nor the event log.  A "free" result is
+    additionally re-confirmed (no listener + bindable) right before the
+    claim is deleted, and the delete and its ``reclaimed`` event commit in
+    the same transaction.  A probe error or a still-occupied port simply
+    keeps the claim for the next round.
+    """
+
+    def __init__(self, manager):
+        self.mgr = manager
+        self.store = manager.store
+        self.pool = None
+        self.inflight = {}  # port -> Future; at most one probe per port
+        self.lock = threading.Lock()
+        self.running = False
+
+    # -- lifecycle ---------------------------------------------------------
+    def start(self):
+        self.running = True
+        self.pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=config.CLAIM_PROBE_WORKERS,
+            thread_name_prefix="claim-probe",
+        )
+        threading.Thread(target=self._loop, daemon=True,
+                         name="claim-sweeper").start()
+
+    def stop(self):
+        self.running = False
+        if self.pool is not None:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _loop(self):
+        while self.running:
+            try:
+                self._collect()
+                self._dispatch()
+            except Exception:
+                sys.stderr.write("claim sweeper round failed:\n"
+                                 + traceback.format_exc())
+            time.sleep(max(0.2, config.RECONCILE_INTERVAL_SECONDS))
+
+    # -- rounds ------------------------------------------------------------
+    def _held_claims(self):
+        """Claims whose preview is gone or exited (a quick, lock-free read)."""
+        with self.store.read() as c:
+            return c.execute(
+                "SELECT pc.port, pc.preview_id, pc.claimed_at "
+                "FROM port_claims pc LEFT JOIN previews p ON p.id = pc.preview_id "
+                "WHERE p.id IS NULL OR p.state = 'exited'"
+            ).fetchall()
+
+    def _dispatch(self):
+        for row in self._held_claims():
+            claim = (row["port"], row["preview_id"], row["claimed_at"])
+            with self.lock:
+                if claim[0] in self.inflight:
+                    continue  # previous probe still running; claim stays held
+                self.inflight[claim[0]] = self.pool.submit(self._probe, claim)
+            print(f"manager: probing held claim on port {claim[0]} "
+                  f"(preview {claim[1]})", flush=True)
+
+    def _collect(self):
+        with self.lock:
+            done = [(port, fut) for port, fut in self.inflight.items()
+                    if fut.done()]
+            for port, _fut in done:
+                self.inflight.pop(port, None)
+        for _port, fut in done:
+            try:
+                claim, outcome, owner = fut.result()
+                self._apply(claim, outcome, owner)
+            except Exception:
+                # A failed probe or apply must never release anything; the
+                # claim is kept and re-checked next round.
+                sys.stderr.write("claim probe/apply failed:\n"
+                                 + traceback.format_exc())
+
+    # -- probing (worker threads, no database access) -----------------------
+    def _probe(self, claim):
+        """Check one held claim.  Returns (claim, outcome, owner_pid)."""
+        port = claim[0]
+        try:
+            if config.CLAIM_PROBE_DELAY_SECONDS:
+                # Demo/test hook: pretend the port check itself is slow.
+                # Interruptible so a manager shutdown is not held up.
+                deadline = time.monotonic() + config.CLAIM_PROBE_DELAY_SECONDS
+                while self.running and time.monotonic() < deadline:
+                    time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+            listening, owner = procs.port_listener(port)
+            if listening:
+                return claim, "held", owner
+            if procs.bindable(port):
+                return claim, "free", None
+            return claim, "held", None  # not listening, but cannot bind either
+        except Exception:
+            return claim, "error", None
+
+    # -- applying (short transactions, guarded by the claim's identity) -----
+    def _apply(self, claim, outcome, owner):
+        port, preview_id, _claimed_at = claim
+        if outcome == "error":
+            print(f"manager: probe of port {port} failed; claim kept, "
+                  f"will retry next round", flush=True)
+            return
+        if outcome == "free":
+            # The probe saw the port free a moment ago.  Before releasing,
+            # confirm it has not been listened on again and can be bound.
+            try:
+                listening, owner = procs.port_listener(port)
+                free = not listening and procs.bindable(port)
+            except Exception:
+                free = False
+            if not free:
+                outcome = "held"
+        if outcome == "held":
+            holder = f"pid {owner}" if owner is not None else "未知进程"
+            with self.store.write() as c:
+                cur = c.execute(
+                    "UPDATE port_claims SET hold_reported = 1 "
+                    "WHERE port = ? AND preview_id IS ? AND claimed_at = ? "
+                    "AND hold_reported = 0", claim)
+                if cur.rowcount:
+                    self.mgr._event(
+                        "port-held", preview_id,
+                        f"端口 {port} 仍被 {holder} 占用，继续保留，不分配", c)
+            return
+        # Free and re-confirmed: release the claim and record the reclaim in
+        # one transaction -- but only if this is still the exact claim the
+        # probe looked at.  If the port was released and handed to a new
+        # preview meanwhile, the DELETE matches nothing: the late result
+        # changes nothing and records no event.
+        with self.store.write() as c:
+            cur = c.execute(
+                "DELETE FROM port_claims "
+                "WHERE port = ? AND preview_id IS ? AND claimed_at = ?", claim)
+            if cur.rowcount:
+                self.mgr._event(
+                    "reclaimed", preview_id,
+                    f"端口 {port} 已确认空闲，释放预留，可再次分配", c)
+                print(f"manager: released held claim on port {port} "
+                      f"(preview {preview_id})", flush=True)
+
+
 class Manager:
     def __init__(self, store: Store):
         self.store = store
         self.identity = IDENT
         self.running = True
+        self.sweeper = ClaimSweeper(self)
 
     # ------------------------------------------------------------------ meta
     def startup(self):
@@ -82,15 +246,18 @@ class Manager:
     def run(self):
         self.startup()
         threading.Thread(target=self.heartbeat_loop, daemon=True).start()
-        while self.running:
-            try:
-                self.tick()
-            except Exception:
-                sys.stderr.write("manager tick failed:\n" + traceback.format_exc())
-            time.sleep(max(0.2, config.RECONCILE_INTERVAL_SECONDS))
+        self.sweeper.start()
+        try:
+            while self.running:
+                try:
+                    self.tick()
+                except Exception:
+                    sys.stderr.write("manager tick failed:\n" + traceback.format_exc())
+                time.sleep(max(0.2, config.RECONCILE_INTERVAL_SECONDS))
+        finally:
+            self.sweeper.stop()
 
     def tick(self):
-        self._sweep_claims()
         rows = self.store.conn.execute(
             "SELECT * FROM previews WHERE state != 'exited' ORDER BY id"
         ).fetchall()
@@ -101,42 +268,6 @@ class Manager:
                 sys.stderr.write(
                     f"manager: preview {row['id']} failed:\n" + traceback.format_exc()
                 )
-
-    def _sweep_claims(self):
-        """Release claims that can never be handed out again.
-
-        Two cases:
-          * the preview row behind a claim is gone (crash mid-create);
-          * the preview exited but its port was held because another process
-            had taken it -- once that occupant is gone the port is free again.
-        In both cases the port is re-checked from scratch before the claim is
-        dropped; an occupied port keeps its claim.
-        """
-        with self.store.write() as c:
-            rows = c.execute(
-                "SELECT pc.port, pc.preview_id, pc.hold_reported, "
-                "p.id AS p_id, p.state AS p_state "
-                "FROM port_claims pc LEFT JOIN previews p ON p.id = pc.preview_id "
-                "WHERE p.id IS NULL OR p.state = 'exited'"
-            ).fetchall()
-            for row in rows:
-                listening, owner = procs.port_listener(row["port"])
-                holder = f"pid {owner}" if owner is not None else "未知进程"
-                if listening:
-                    if not row["hold_reported"]:
-                        c.execute(
-                            "UPDATE port_claims SET hold_reported = 1 WHERE port = ?",
-                            (row["port"],))
-                        self._event(
-                            "port-held", row["preview_id"],
-                            f"端口 {row['port']} 仍被 {holder} 占用，继续保留，不分配", c)
-                    continue
-                if procs.port_free(row["port"]):
-                    c.execute("DELETE FROM port_claims WHERE port = ?",
-                              (row["port"],))
-                    self._event(
-                        "reclaimed", row["preview_id"],
-                        f"端口 {row['port']} 已确认空闲，释放预留，可再次分配", c)
 
     # --------------------------------------------------------------- helpers
     def _event(self, kind, preview_id, message, conn=None):

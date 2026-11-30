@@ -13,6 +13,17 @@ def _int(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+def _float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
 # Ports the platform is allowed to hand out.  A private range by default so the
 # platform does not fight with the kernel's ephemeral range.  Keep it in sync
 # with the published range in docker-compose.yml.
@@ -34,6 +45,15 @@ HEARTBEAT_STALE_SECONDS = _int("PREVIEW_HEARTBEAT_STALE", 10)
 # Reap lease: how long one manager may act on a preview before another manager
 # (e.g. after a crash/restart) may take over.
 REAP_LEASE_SECONDS = _int("PREVIEW_REAP_LEASE", 6)
+
+# Background re-check of held port claims (ports kept because another process
+# occupies them).  Probes run in worker threads outside any database
+# transaction, so a slow port check never blocks the web page or the
+# manager's reconcile loop.
+CLAIM_PROBE_WORKERS = _int("PREVIEW_CLAIM_PROBE_WORKERS", 4)
+# Demo/test hook: artificial delay inside each held-claim probe, to make a
+# slow port check observable.  Always 0 in production.
+CLAIM_PROBE_DELAY_SECONDS = _float("PREVIEW_CLAIM_PROBE_DELAY", 0.0)
 
 # Grace period after SIGTERM before SIGKILL.
 STOP_GRACE_SECONDS = _int("PREVIEW_STOP_GRACE", 5)

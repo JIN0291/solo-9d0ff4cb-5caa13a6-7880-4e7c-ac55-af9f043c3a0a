@@ -133,6 +133,13 @@ class Platform:
         except OSError:
             return ""
 
+    def log_text(self):
+        try:
+            with open(os.path.join(self.dir, "supervisor.log")) as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
     def state(self):
         return http("GET", self.base + "/api/state")[1]
 
